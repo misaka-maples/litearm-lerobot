@@ -1,21 +1,18 @@
 #!/usr/bin/env python3
 """Record a LiteArm teleop episode into a LeRobotDataset (no cameras).
 
-While the arm is in zero-gravity (or being moved by a script), each step
-records the current joint positions as both observation and action.
-
-Output layout: <root>/<repo_id> — directly usable with the LeRobot train
-scripts (policy training) once a camera feature is added if needed.
+Uses LeRobot's ``hw_to_dataset_features`` and ``build_dataset_frame`` so the
+recorded dataset layout matches ``lerobot-record`` and ``lerobot-train``.
 """
 import argparse
 import time
 from pathlib import Path
 
-import numpy as np
-
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
+from lerobot.datasets.utils import build_dataset_frame, hw_to_dataset_features
+from lerobot.utils.constants import ACTION, OBS_STR
 
-from litearm_lerobot import LiteArmRobot, LiteArmRobotConfig
+from litearm_lerobot import LiteArmRobot, LiteArmRobotConfig, joint_names_for
 
 
 def main():
@@ -33,14 +30,14 @@ def main():
 
     cfg = LiteArmRobotConfig(port=args.port)
     with LiteArmRobot(cfg) as robot:
-        # LeRobotDataset.create expects full feature specs (not the shorthand
-        # returned by robot.observation_features / action_features).
-        features = {
-            "observation.state": {"dtype": "float32", "shape": (robot.config.num_joints,)},
-            "action": {"dtype": "float32", "shape": (robot.config.num_joints,)},
-        }
-        # LeRobotDataset.create stores the dataset directly at <root>/<repo_id>
-        # and requires that directory not to exist yet (no silent overwrites).
+        obs_features = hw_to_dataset_features(
+            robot.observation_features, OBS_STR, use_video=False
+        )
+        act_features = hw_to_dataset_features(
+            robot.action_features, ACTION, use_video=False
+        )
+        features = {**obs_features, **act_features}
+
         dataset_root = Path(args.root) / args.repo_id
         if dataset_root.exists():
             raise SystemExit(
@@ -56,19 +53,21 @@ def main():
             use_videos=False,
         )
         print(f"dataset: {dataset}")
+        names = joint_names_for(robot.config.num_joints)
 
         for episode in range(args.episodes):
             print(f"--- episode {episode}/{args.episodes}: move the arm ... ---")
             dataset.episode_buffer = dataset.create_episode_buffer()
-            for step in range(args.episode_length):
+            for _ in range(args.episode_length):
                 obs = robot.get_observation()
-                action = list(obs["observation.state"])
-                robot.send_action({"action": action})      # hold / follow the demo
-                dataset.add_frame({
-                    "observation.state": np.asarray(obs["observation.state"], dtype=np.float32),
-                    "action": np.asarray(action, dtype=np.float32),
+                action = {k: obs[k] for k in names}
+                sent = robot.send_action(action)
+                frame = {
+                    **build_dataset_frame(obs_features, obs, prefix=OBS_STR),
+                    **build_dataset_frame(act_features, sent, prefix=ACTION),
                     "task": args.task,
-                })
+                }
+                dataset.add_frame(frame)
                 time.sleep(1.0 / args.fps)
             dataset.save_episode()
             print(f"--- episode {episode} saved ---")

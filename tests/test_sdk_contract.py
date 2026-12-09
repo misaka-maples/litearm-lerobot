@@ -48,6 +48,8 @@ _METHOD_KWARGS = {
     "movej": ["q", "speed"],
     "joint_follow": ["q", "dq", "kp", "kd"],
     "move_js": ["q", "dq"],
+    "zero_g_start": ["period"],
+    "zero_g_stop": ["raise_on_lost"],
     "close": [],
 }
 

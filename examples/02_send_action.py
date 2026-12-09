@@ -12,7 +12,7 @@ import argparse
 import math
 import time
 
-from litearm_lerobot import LiteArmRobot, LiteArmRobotConfig
+from litearm_lerobot import LiteArmRobot, LiteArmRobotConfig, joint_names_for
 
 
 def main():
@@ -29,16 +29,18 @@ def main():
 
     cfg = LiteArmRobotConfig(port=args.port)
     with LiteArmRobot(cfg) as robot:
-        q0 = list(robot.get_observation()["observation.state"])   # start pose
+        names = joint_names_for(robot.config.num_joints)
+        obs0 = robot.get_observation()
+        q0 = [obs0[k] for k in names]
         print(f"start pose: {[round(v, 4) for v in q0]}")
         start = time.monotonic()
         while time.monotonic() - start < args.duration:
             t = time.monotonic() - start
             # Offset from the MEASURED start pose. Passing an absolute joint
             # vector would send the arm across its whole range on the first step.
-            q = list(q0)
-            q[0] += args.amplitude * math.sin(0.5 * t)
-            robot.send_action({"action": q})
+            action = {k: q0[i] for i, k in enumerate(names)}
+            action[names[0]] += args.amplitude * math.sin(0.5 * t)
+            robot.send_action(action)
             time.sleep(1.0 / args.hz)
 
 

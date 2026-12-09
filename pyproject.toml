@@ -3,7 +3,7 @@ requires = ["setuptools>=64", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "litearm-lerobot"
+name = "lerobot_robot_litearm"
 # PLACEHOLDER — do not edit, do not read. semantic-release owns the version; the
 # git tag is the only source of truth (AGENTS.md §3).
 # AGENTS.md spells the placeholder `0.0.0-semantic-release`, but that is not valid
@@ -13,7 +13,7 @@ name = "litearm-lerobot"
 # the source-only shape), so the local label is inert. Same fix as
 # litearm-studio/daemon, which is in the identical situation.
 version = "0.0.0+semantic-release"
-description = "LeRobot driver for the LiteArm robotic arm (wraps litearm-python)"
+description = "LeRobot robot and teleoperator plugins for LiteArm and LiteGrip (wraps litearm-python)"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "LicenseRef-Proprietary"
@@ -26,7 +26,14 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+gripper = [
+    "litegrip @ git+https://github.com/nexform-tech/litegrip-python.git@0d46d6d8c598c0caa1ca863748dffb0328d5b80e",
+]
 dev = ["pytest>=7.0"]
+all = [
+    "litegrip @ git+https://github.com/nexform-tech/litegrip-python.git@0d46d6d8c598c0caa1ca863748dffb0328d5b80e",
+    "pytest>=7.0",
+]
 
 [tool.setuptools]
 include-package-data = false

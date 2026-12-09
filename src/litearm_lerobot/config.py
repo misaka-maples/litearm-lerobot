@@ -4,8 +4,10 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import List, Optional
 
+from lerobot.cameras import CameraConfig
 from lerobot.robots.config import RobotConfig
 
+from .gripper import LiteGripOptions
 from .servo import (
     ACTUATORS,
     DEFAULT_ACCEL_LIMIT,
@@ -13,6 +15,11 @@ from .servo import (
     DEFAULT_K_P,
     DEFAULT_SPEED_LIMIT,
 )
+
+
+def joint_names_for(num_joints: int) -> tuple[str, ...]:
+    """Return canonical LeRobot joint action/state names for ``num_joints`` axes."""
+    return tuple(f"joint{i}.pos" for i in range(1, num_joints + 1))
 
 
 @RobotConfig.register_subclass("litearm")
@@ -44,6 +51,12 @@ class LiteArmRobotConfig(RobotConfig):
     #: 接管托举时长（秒）。照 litearm-server 的 `engage_sec`。
     engage_sec: float = 0.3
 
+    # -- 外设（可选相机与 LiteGrip 夹爪）----------------------------------------
+    #: LeRobot 相机配置映射，键为观测特征名（不能含 `.`）。
+    cameras: dict[str, CameraConfig] = field(default_factory=dict)
+    #: 可选 LiteGrip 夹爪配置；`enabled=False` 时不连接 CAN 设备也不暴露 `gripper.pos`。
+    gripper: LiteGripOptions = field(default_factory=LiteGripOptions)
+
     # -- 安全 ----------------------------------------------------------------
     #: 软限位内缩量（rad）。⚠⚠ **不能调大**：J4 的固件上端只有 +0.017547，
     #: 取 0.02 就把 J4 正半轴抹掉（且不报错）。见 safety.DEFAULT_LIMIT_MARGIN。
@@ -72,6 +85,12 @@ class LiteArmRobotConfig(RobotConfig):
                 raise ValueError(
                     f"{name} 需要 {self.num_joints} 个值，收到 {len(vals)}"
                 )
+        for cam_name in self.cameras:
+            if not cam_name or "." in cam_name:
+                raise ValueError(
+                    f"相机特征名不能为空且不能包含 '.'，收到 {cam_name!r}"
+                )
+        self.gripper.validate()
         if self.actuator == "move_js" and (self.k_p is not None or self.k_d is not None):
             # ⚠ move_js 没有随帧增益通道。这里**不抛**（抛会让一个本来能跑的
             #   配置起不来），但必须让调用方知道自己的值被忽略了 —— 由 robot.py

@@ -1,13 +1,23 @@
-"""LiteArmRobot 生命周期测试。"""
+"""LiteArmRobot 生命周期与扁平特征契约测试。"""
 from __future__ import annotations
 
 import threading
 import time
 
+import numpy as np
 import pytest
+from lerobot.cameras.opencv import OpenCVCameraConfig
 
 import litearm
-from litearm_lerobot import LiteArmRobot, LiteArmRobotConfig
+import litearm_lerobot.robot as robot_module
+from litearm_lerobot import (
+    LiteArmRobot,
+    LiteArmRobotConfig,
+    LiteGripOptions,
+    joint_names_for,
+)
+
+JOINT_NAMES = joint_names_for(7)
 
 
 def _wait(predicate, timeout=2.0, interval=0.005):
@@ -19,12 +29,20 @@ def _wait(predicate, timeout=2.0, interval=0.005):
     return predicate()
 
 
+def _action(vals=None, **extra):
+    if vals is None:
+        vals = [0.0] * 7
+    d = {name: float(v) for name, v in zip(JOINT_NAMES, vals, strict=True)}
+    d.update(extra)
+    return d
+
+
 # ── 元数据 ─────────────────────────────────────────────────────────────────
 
 def test_features(make_robot):
     robot, _ = make_robot()
-    assert robot.observation_features == {"observation.state": (7,)}
-    assert robot.action_features == {"action": (7,)}
+    assert robot.observation_features == {name: float for name in JOINT_NAMES}
+    assert robot.action_features == {name: float for name in JOINT_NAMES}
 
 
 def test_not_connected_by_default(make_robot):
@@ -34,7 +52,7 @@ def test_not_connected_by_default(make_robot):
     with pytest.raises(RuntimeError):
         robot.get_observation()
     with pytest.raises(RuntimeError):
-        robot.send_action({"action": [0.0] * 7})
+        robot.send_action(_action())
 
 
 def test_calibrate_and_configure_are_noops(make_robot):
@@ -113,12 +131,7 @@ def test_move_js_plus_explicit_gains_warns(make_robot, caplog):
 # ── 只读会话（enable_on_connect=False） ────────────────────────────────────
 
 def test_no_enable_connect_never_commands_the_arm(make_robot):
-    """`enable_on_connect=False` 是**真·只读**会话：伺服环不起，一拍都不发。
-
-    ⚠ 回归墓碑：旧实现照样起伺服环，而 `0x08` 首帧在未使能时被固件整帧拒
-    （`control_loop.c:966` `if (!g_arm.enabled) return 0x03;`）⇒ 线程第一拍就死，
-    之后每个 `get_observation` / `send_action` 都抛。只读模式必须真的不动臂。
-    """
+    """`enable_on_connect=False` 是**真·只读**会话：伺服环不起，一拍都不发。"""
     robot, arm = make_robot(enable_on_connect=False)
     robot.connect()
     try:
@@ -139,7 +152,7 @@ def test_no_enable_connect_still_reads_observations(make_robot):
     robot.connect()
     try:
         obs = robot.get_observation()
-        assert obs["observation.state"] == pytest.approx(arm.q)
+        assert [obs[name] for name in JOINT_NAMES] == pytest.approx(arm.q)
         assert robot.is_connected
     finally:
         robot.disconnect()
@@ -151,7 +164,7 @@ def test_send_action_without_enable_raises_and_says_how(make_robot):
     robot.connect()
     try:
         with pytest.raises(RuntimeError) as ei:
-            robot.send_action({"action": [0.0] * 7})
+            robot.send_action(_action())
         msg = str(ei.value)
         assert "enable" in msg.lower() or "使能" in msg, f"消息没说清原因：{msg}"
         time.sleep(0.15)
@@ -172,14 +185,14 @@ def test_disconnect_without_enable_issues_no_movej_and_closes(make_robot):
 
 # ── 观测 ───────────────────────────────────────────────────────────────────
 
-def test_get_observation_reads_the_envelope(make_robot):
+def test_get_observation_reads_flat_joint_dict(make_robot):
     robot, arm = make_robot()
     arm.q = [0.11, 0.22, 0.33, 0.0, 0.0, 0.0, 0.0]
     robot.connect()
     try:
         obs = robot.get_observation()
-        assert obs["observation.state"] == pytest.approx(arm.q)
-        assert len(obs["observation.state"]) == 7
+        assert set(obs) == set(JOINT_NAMES)
+        assert [obs[name] for name in JOINT_NAMES] == pytest.approx(arm.q)
     finally:
         robot.disconnect()
 
@@ -188,14 +201,13 @@ def test_get_observation_reads_the_envelope(make_robot):
 
 def test_send_action_returns_the_clamped_value(make_robot):
     """LeRobot 契约：返回**实际发出的**动作。"""
-    robot, arm = make_robot()
+    robot, _ = make_robot()
     robot.connect()
     try:
         # J4 上端 0.0175，给 5.0 必被钳
-        target = [0.0, 0.0, 0.0, 5.0, 0.0, 0.0, 0.0]
-        out = robot.send_action({"action": target})
-        assert out["action"][3] < 0.0175
-        assert out["action"][:3] == pytest.approx([0.0, 0.0, 0.0])
+        out = robot.send_action(_action([0.0, 0.0, 0.0, 5.0, 0.0, 0.0, 0.0]))
+        assert out["joint4.pos"] < 0.0175
+        assert [out[f"joint{i}.pos"] for i in range(1, 4)] == pytest.approx([0.0, 0.0, 0.0])
     finally:
         robot.disconnect()
 
@@ -205,19 +217,19 @@ def test_send_action_warns_on_saturation(make_robot, caplog):
     robot.connect()
     try:
         with caplog.at_level("WARNING"):
-            robot.send_action({"action": [0.0, 0.0, 0.0, 5.0, 0.0, 0.0, 0.0]})
+            robot.send_action(_action([0.0, 0.0, 0.0, 5.0, 0.0, 0.0, 0.0]))
         assert any("钳" in r.message or "J4" in r.message for r in caplog.records)
     finally:
         robot.disconnect()
 
 
 def test_send_action_reaches_the_servo(make_robot):
-    """断言对着 `send_action` 的**返回值**（即钳位后的实际目标）——
-    对着原始输入断言会在 J4 上必挂：J4 上端只有 0.0175，任何大目标都被钳。"""
+    """断言对着 `send_action` 的**返回值**（即钳位后的实际目标）。"""
     robot, arm = make_robot()
     robot.connect()
     try:
-        sent = robot.send_action({"action": [0.2] * 7})["action"]
+        sent_dict = robot.send_action(_action([0.2] * 7))
+        sent = [sent_dict[name] for name in JOINT_NAMES]
         assert _wait(lambda: any(
             max(abs(a - b) for a, b in zip(c[1], sent)) < 1e-3
             for c in arm.calls_named("joint_follow")
@@ -230,14 +242,16 @@ def test_send_action_validates_shape_and_finiteness(make_robot):
     robot, _ = make_robot()
     robot.connect()
     try:
-        with pytest.raises(ValueError):
-            robot.send_action({"action": [0.0] * 6})
+        incomplete = _action()
+        incomplete.pop("joint7.pos")
+        with pytest.raises(ValueError, match="joint7.pos"):
+            robot.send_action(incomplete)
         with pytest.raises(ValueError):
             robot.send_action({})
         with pytest.raises(ValueError):
-            robot.send_action({"action": [float("nan")] * 7})
+            robot.send_action(_action([float("nan")] * 7))
         with pytest.raises(ValueError):
-            robot.send_action({"action": [float("inf")] * 7})
+            robot.send_action(_action([float("inf")] * 7))
     finally:
         robot.disconnect()
 
@@ -250,7 +264,7 @@ def test_servo_death_makes_later_calls_raise(make_robot):
         arm.raise_on["joint_follow"] = RuntimeError("链路坏")
         assert _wait(lambda: robot._servo.error is not None)
         with pytest.raises(RuntimeError, match="链路坏"):
-            robot.send_action({"action": [0.0] * 7})
+            robot.send_action(_action())
         with pytest.raises(RuntimeError, match="链路坏"):
             robot.get_observation()
     finally:
@@ -286,12 +300,6 @@ def test_disconnect_is_idempotent(make_robot):
 
 
 def test_disconnect_does_not_hold_twice_after_the_servo_took_over(make_robot):
-    """伺服环死时会**自己**接管（`movej` 回当前实测位姿）。
-
-    收尾再接管一次 = 两条 `movej` 抢同一个 `(id, echo_cmd)` 应答队列、各自清掉
-    对方的 ACK，而 `close()` 落在飞行中 —— 最坏是臂**仍在伺服态而链路已关**，
-    0.1 s 看门狗 fail-soft。`servo.error` 非 None 就是"接管已经做过"的信号。
-    """
     robot, arm = make_robot()
     robot.connect()
     arm.raise_on["joint_follow"] = RuntimeError("链路坏")
@@ -304,12 +312,6 @@ def test_disconnect_does_not_hold_twice_after_the_servo_took_over(make_robot):
 
 
 def test_disconnect_does_not_race_a_wedged_servo_thread(make_robot):
-    """线程还活着（没停下、`error` 也还没置）时收尾**同样**不许发第二条 `movej`。
-
-    ⚠ 这一格 `servo.error is not None` 判据盖不住：`error` 是线程**做完接管之后**
-    才置的，而那之前它可能正卡在自己的 `hold_at_current` 里。判据是"线程活着 ⇒
-    两条 movej 会共用一条 `(id, echo_cmd)` 应答队列"。
-    """
     robot, arm = make_robot(move_timeout=0.05)     # join 预算 = 0.05 + 2.0 s
     release = threading.Event()
     entered = threading.Event()
@@ -345,3 +347,112 @@ def test_context_manager_connects_and_disconnects(make_robot):
     with robot:
         assert robot.is_connected
     assert arm.closed
+
+
+# ── 相机 + 夹爪集成（LiteArmRobot 原生支持）──────────────────────────────────
+
+class _AsyncReadCamera:
+    """LeRobot 0.4.3 Camera style: exposes async_read(), no read_latest()."""
+
+    def __init__(self):
+        self.is_connected = False
+        self.image = np.zeros((480, 640, 3), dtype=np.uint8)
+        self.calls = []
+
+    def connect(self):
+        self.calls.append("connect")
+        self.is_connected = True
+
+    def async_read(self):
+        self.calls.append("async_read")
+        return self.image
+
+    def disconnect(self):
+        self.calls.append("disconnect")
+        self.is_connected = False
+
+
+class _ReadLatestCamera:
+    """LeRobot 0.4.4+ Camera style: exposes read_latest()."""
+
+    def __init__(self):
+        self.is_connected = False
+        self.image = np.ones((480, 640, 3), dtype=np.uint8)
+        self.calls = []
+
+    def connect(self):
+        self.calls.append("connect")
+        self.is_connected = True
+
+    def read_latest(self):
+        self.calls.append("read_latest")
+        return self.image
+
+    def disconnect(self):
+        self.calls.append("disconnect")
+        self.is_connected = False
+
+
+@pytest.mark.parametrize("cam_cls,expected_call", [
+    (_AsyncReadCamera, "async_read"),
+    (_ReadLatestCamera, "read_latest"),
+])
+def test_litearm_robot_supports_cameras_across_lerobot_versions(
+    monkeypatch, cam_cls, expected_call
+):
+    from conftest import FakeArm
+
+    arm = FakeArm()
+    cam = cam_cls()
+    monkeypatch.setattr(litearm, "Arm", lambda *a, **kw: arm)
+    monkeypatch.setattr(
+        robot_module,
+        "make_cameras_from_configs",
+        lambda cfgs: {next(iter(cfgs)): cam},
+    )
+    cfg = LiteArmRobotConfig(
+        cameras={
+            "front": OpenCVCameraConfig(index_or_path=0, width=640, height=480, fps=30)
+        }
+    )
+    robot = LiteArmRobot(cfg)
+    assert robot.observation_features["front"] == (480, 640, 3)
+    with robot:
+        obs = robot.get_observation()
+        assert obs["front"] is cam.image
+        assert expected_call in cam.calls
+    assert "disconnect" in cam.calls
+
+
+def test_litearm_robot_supports_optional_gripper_and_atomic_validation(
+    fake_gripper, monkeypatch, tmp_path
+):
+    from conftest import FakeArm
+
+    arm = FakeArm()
+    monkeypatch.setattr(litearm, "Arm", lambda *a, **kw: arm)
+    cfg = LiteArmRobotConfig(
+        gripper=LiteGripOptions(
+            enabled=True,
+            calibration_file=str(tmp_path / "cal.json"),
+            hold_hz=50.0,
+            grasp_hold_s=0.01,
+        )
+    )
+    robot = LiteArmRobot(cfg)
+    assert "gripper.pos" in robot.observation_features
+    assert "gripper.pos" in robot.action_features
+
+    with robot:
+        obs = robot.get_observation()
+        assert "gripper.pos" in obs
+
+        # Atomic check: invalid gripper target must not move arm target
+        calls_before = len(arm.calls_named("joint_follow"))
+        with pytest.raises(ValueError, match="finite"):
+            robot.send_action(_action([0.5] * 7, **{"gripper.pos": float("nan")}))
+        assert robot._servo._target is None
+        assert len(arm.calls_named("joint_follow")) >= calls_before
+
+        accepted = robot.send_action(_action([0.1] * 7, **{"gripper.pos": 1.0}))
+        assert accepted["gripper.pos"] == pytest.approx(1.0)

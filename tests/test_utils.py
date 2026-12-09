@@ -1,74 +1,85 @@
-"""Tests for the LeRobot CLI integration helper."""
+"""Tests for the LeRobot integration helper (register)."""
 from __future__ import annotations
 
-import pytest
+import litearm
 
-from litearm_lerobot import register
+from litearm_lerobot import (
+    LiteArmGripCameraRobot,
+    LiteArmGripCameraRobotConfig,
+    LiteArmLeader,
+    LiteArmLeaderConfig,
+    LiteArmRobot,
+    LiteArmRobotConfig,
+    LiteGripOptions,
+    register,
+)
 
 
 def test_register_is_idempotent():
-    import litearm_lerobot.robot  # noqa: F401  (imports LiteArmRobot class)
-
+    import lerobot.processor  # noqa: F401
     from lerobot.robots import utils as robot_utils
+    from lerobot.teleoperators import utils as teleop_utils
 
     register()
-    patched = robot_utils.make_robot_from_config
-    assert getattr(patched, "_litearm_registered", False) is True
+    patched_robot = robot_utils.make_robot_from_config
+    patched_teleop = teleop_utils.make_teleoperator_from_config
+    assert getattr(patched_robot, "_litearm_registered", False) is True
+    assert getattr(patched_teleop, "_litearm_registered", False) is True
     register()  # second call must not break anything
-    assert robot_utils.make_robot_from_config is patched
+    assert robot_utils.make_robot_from_config is patched_robot
+    assert teleop_utils.make_teleoperator_from_config is patched_teleop
 
 
-def test_register_returns_litearm_robot(monkeypatch):
-    """`register()` 之后，`type == 'litearm'` 的配置能造出 LiteArmRobot。"""
-    import litearm
-
-    from litearm_lerobot import LiteArmRobot
-
-    class _Arm:
-        def __init__(self, **kw):
-            self.n = 7
-            self.params = self
-
-        def connect(self):
-            return self
-
-        def get_state(self, refresh=False):
-            from conftest import FakeMsg, FakeRobotState, FakeJointState
-            return FakeMsg(FakeRobotState(
-                joints=[FakeJointState() for _ in range(7)]))
-
-        def all_joint_params(self):
-            from conftest import FakeJointParam, FakeArm
-            return [FakeJointParam(*lo_hi) for lo_hi in FakeArm.LIMITS]
-
-        def enable(self, attempts=12):
-            pass
-
-        def close(self):
-            pass
-
-    monkeypatch.setattr(litearm, "Arm", lambda *a, **kw: _Arm())
-    register()
-
+def test_register_returns_litearm_devices(monkeypatch, tmp_path):
+    from lerobot.cameras.opencv import OpenCVCameraConfig
+    import lerobot.processor  # noqa: F401
     from lerobot.robots import utils as robot_utils
-    from litearm_lerobot import LiteArmRobotConfig
+    from lerobot.teleoperators import utils as teleop_utils
+
+    from conftest import FakeArm
+
+    monkeypatch.setattr(litearm, "Arm", lambda *a, **kw: FakeArm())
+    register()
 
     robot = robot_utils.make_robot_from_config(LiteArmRobotConfig())
     assert isinstance(robot, LiteArmRobot)
 
+    grip_cam = robot_utils.make_robot_from_config(
+        LiteArmGripCameraRobotConfig(
+            cameras={
+                "wrist": OpenCVCameraConfig(
+                    index_or_path=0, fps=30, width=640, height=480
+                )
+            },
+            enable_on_connect=True,
+            gripper=LiteGripOptions(
+                enabled=True,
+                calibration_file=str(tmp_path / "cal.json"),
+            ),
+        )
+    )
+    assert isinstance(grip_cam, LiteArmGripCameraRobot)
+
+    leader = teleop_utils.make_teleoperator_from_config(LiteArmLeaderConfig())
+    assert isinstance(leader, LiteArmLeader)
+
 
 def test_register_falls_through_for_other_types(monkeypatch):
+    import lerobot.processor  # noqa: F401
     from lerobot.robots import utils as robot_utils
+    from lerobot.teleoperators import utils as teleop_utils
 
-    sentinel = object()
+    sentinel_robot = object()
+    sentinel_teleop = object()
 
-    def fake_original(config):
-        return sentinel
-
-    monkeypatch.setattr(robot_utils, "make_robot_from_config", fake_original)
+    monkeypatch.setattr(robot_utils, "make_robot_from_config", lambda cfg: sentinel_robot)
+    monkeypatch.setattr(
+        teleop_utils, "make_teleoperator_from_config", lambda cfg: sentinel_teleop
+    )
     register()
 
     class _OtherConfig:
         type = "so100_follower"
 
-    assert robot_utils.make_robot_from_config(_OtherConfig()) is sentinel
+    assert robot_utils.make_robot_from_config(_OtherConfig()) is sentinel_robot
+    assert teleop_utils.make_teleoperator_from_config(_OtherConfig()) is sentinel_teleop

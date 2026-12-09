@@ -45,9 +45,11 @@ evaluation scripts — can drive a LiteArm unchanged.
 
 | Concern | Implementation |
 |---|---|
-| Robot type name | `"litearm"` (registered in LeRobot's config registry) |
-| Observation | `{"observation.state": [q0..q6]}` — 7 absolute joint positions |
-| Action | `{"action": [q0..q6]}` — 7 joint position targets |
+| Distribution / plugin name | `lerobot_robot_litearm` (auto-discovered by LeRobot CLI) |
+| Robot type names | `"litearm"` (7-DOF arm + optional gripper/cameras), `"litearm_grip_camera"` (strict 8-D policy adapter) |
+| Teleoperator type name | `"litearm_leader"` (zero-gravity leader arm + optional gripper key trigger) |
+| Observation | `{"joint1.pos": float, ..., "joint7.pos": float}` (+ optional `"gripper.pos"`, camera frames) |
+| Action | `{"joint1.pos": float, ..., "joint7.pos": float}` (+ optional `"gripper.pos"`) |
 | Calibration | No-op — the arm reports absolute encoder positions, no homing |
 | Motion | `arm.joint_follow (0x08)` via a background servo loop |
 | Backend | `litearm.Arm` → USB CDC (`1d50:606f`) → STM32 → motors |
@@ -72,8 +74,8 @@ The LiteArm reports **absolute** joint positions from the arm controller, so
 ## Installation
 
 ```bash
-pip install litearm-lerobot            # release install
-pip install -e .                       # development install (from this directory)
+pip install -e .                       # arm + cameras + LiteArmLeader teleop
+pip install -e ".[gripper]"            # also install LiteGrip CAN gripper support
 ```
 
 If you use a dedicated LeRobot environment, install into it instead:
@@ -91,16 +93,17 @@ python -m pytest tests/ -q
 ## Quick start
 
 ```python
-from litearm_lerobot import LiteArmRobot, LiteArmRobotConfig
+from litearm_lerobot import LiteArmRobot, LiteArmRobotConfig, joint_names_for
 
 # port=None finds the CDC port by VID:PID 1d50:606f.
 with LiteArmRobot(LiteArmRobotConfig(port=None)) as robot:
-    obs = robot.get_observation()             # {"observation.state": [q0..q6]}
-    print(robot.observation_features)         # {"observation.state": (7,)}
+    obs = robot.get_observation()             # {"joint1.pos": q0, ..., "joint7.pos": q6}
+    print(robot.observation_features)         # {"joint1.pos": float, ..., "joint7.pos": float}
 
-    q = list(obs["observation.state"])        # read the pose the arm is in
-    q[0] += 0.05                              # then offset from it
-    robot.send_action({"action": q})          # non-blocking
+    names = joint_names_for(robot.config.num_joints)
+    action = {k: obs[k] for k in names}       # read the pose the arm is in
+    action[names[0]] += 0.05                  # then offset from it
+    robot.send_action(action)                 # non-blocking
 ```
 
 `LiteArmRobot` is registered with LeRobot's config registry under the name
@@ -162,23 +165,24 @@ numbers between boots; leave `port=None` and let the SDK match `VID:PID 1d50:606
 
 ## Observation / action loop
 
-Both vectors are the **seven absolute joint positions** reported by the arm
-controller. The observation/action features are:
+Both observation and action use LeRobot's flat per-joint dictionary schema (plus
+optional `"gripper.pos"` in radians when `gripper.enabled=True`, and camera images
+when `cameras` is configured):
 
 ```text
-observation_features = {"observation.state": (7,)}
-action_features      = {"action": (7,)}
+observation_features = {"joint1.pos": float, ..., "joint7.pos": float}
+action_features      = {"joint1.pos": float, ..., "joint7.pos": float}
 ```
 
 ```python
 while not done:
-    obs = robot.get_observation()          # {"observation.state": [q0..q6]}
-    action = policy(obs["observation.state"])
-    robot.send_action({"action": action})
+    obs = robot.get_observation()          # {"joint1.pos": q0, ..., "joint7.pos": q6}
+    action = policy(obs)
+    robot.send_action(action)
 ```
 
-`send_action` validates the input (the `"action"` key must exist and hold exactly
-`num_joints` values) and then does three things:
+`send_action` validates the input (every `joint{i}.pos` key — and `"gripper.pos"`
+when gripper is enabled — must exist and hold finite floats) and then does three things:
 
 - Clamps the target into the soft limits read from the firmware. A clamped axis
   is logged with its name and the original value.
@@ -244,18 +248,33 @@ The ready-made recording script is
 
 ## LeRobot CLI integration
 
-LeRobot builds robots through `lerobot.robots.utils.make_robot_from_config`, an
-internal if/elif chain over the built-in robot names — `litearm` is not in it by
-default. `litearm_lerobot.utils.register()` monkey-patches that function to add
-the `litearm` branch:
+This package installs under the distribution name **`lerobot_robot_litearm`**,
+which matches LeRobot's third-party plugin discovery prefix
+(`lerobot_robot_*`). Standard LeRobot CLI tools automatically discover
+`--robot.type=litearm`, `--robot.type=litearm_grip_camera`, and
+`--teleop.type=litearm_leader` without any manual patching:
 
-```python
-from litearm_lerobot.utils import register
-register()            # idempotent; call once at program startup
+```bash
+# Teleoperate follower LiteArm from a zero-gravity leader LiteArm
+lerobot-teleoperate \
+  --robot.type=litearm --robot.port=/dev/ttyACM0 --robot.id=follower \
+  --teleop.type=litearm_leader --teleop.port=/dev/ttyACM1 --teleop.id=leader
+
+# Record a dataset with camera + LiteGrip gripper
+lerobot-record \
+  --robot.type=litearm --robot.port=/dev/ttyACM0 --robot.id=follower \
+  --robot.gripper.enabled=true --robot.gripper.channel=can0 \
+  --robot.cameras="{front: {type: opencv, index_or_path: 0, width: 640, height: 480, fps: 30}}" \
+  --teleop.type=litearm_leader --teleop.port=/dev/ttyACM1 --teleop.gripper_enabled=true \
+  --dataset.repo_id=local/litearm_demo --dataset.single_task="pick and place"
+
+# Replay a recorded episode or calibrate (no-op check)
+lerobot-replay --robot.type=litearm --robot.id=follower --dataset.repo_id=local/litearm_demo
+lerobot-calibrate --robot.type=litearm --robot.id=follower
 ```
 
-After that, any config whose `type` is `litearm` resolves to
-`LiteArmRobot`. Programmatic use (the Quick Start path) needs no patching.
+For custom Python entrypoints that do not call `register_third_party_plugins()`,
+`litearm_lerobot.utils.register()` remains available as an idempotent helper.
 
 ## Examples
 
@@ -302,14 +321,19 @@ first step. Each example's options are described in
 
 ```text
 litearm-lerobot/
-├── pyproject.toml             package metadata + pytest config
+├── pyproject.toml             package metadata (lerobot_robot_litearm) + pytest config
+├── src/lerobot_robot_litearm/
+│   └── __init__.py            LeRobot CLI plugin entrypoint (re-exports litearm_lerobot)
 ├── src/litearm_lerobot/
-│   ├── __init__.py            public API (LiteArmRobot, LiteArmRobotConfig, register)
-│   ├── config.py              LiteArmRobotConfig (LeRobot RobotConfig subclass)
-│   ├── robot.py               LiteArmRobot — the LeRobot Robot implementation
+│   ├── __init__.py            public API
+│   ├── config.py              LiteArmRobotConfig (with cameras & LiteGrip options)
+│   ├── robot.py               LiteArmRobot — LeRobot Robot implementation
+│   ├── grip_camera_robot.py   LiteArmGripCameraRobot — strict 8-D policy adapter
+│   ├── gripper.py             LiteGripController — CAN gripper worker
+│   ├── teleop.py              LiteArmLeader — zero-g leader arm Teleoperator
 │   ├── servo.py               ServoLoop (background thread), the single _send()
 │   ├── safety.py              soft-limit read + clamp + rate-limited reference
-│   └── utils.py               register() — LeRobot factory monkey-patch
+│   └── utils.py               register() — optional LeRobot factory helper
 ├── examples/
 │   ├── 01_read_observation.py
 │   ├── 02_send_action.py

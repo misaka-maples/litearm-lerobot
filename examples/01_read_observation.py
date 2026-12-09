@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Read LiteArm observations through the LeRobot Robot interface.
 
-Connects, prints the observation features and a few state vectors.
+Connects, prints the observation features and a few joint state dictionaries.
 
 Two modes:
 
@@ -15,7 +15,7 @@ Two modes:
 """
 import argparse
 
-from litearm_lerobot import LiteArmRobot, LiteArmRobotConfig
+from litearm_lerobot import LiteArmRobot, LiteArmRobotConfig, joint_names_for
 
 
 def main():
@@ -35,10 +35,11 @@ def main():
                              enable_on_connect=not args.no_enable)
     with LiteArmRobot(cfg) as robot:
         print("observation_features:", robot.observation_features)
+        names = joint_names_for(robot.config.num_joints)
         for i in range(args.count):
             obs = robot.get_observation()
-            print(f"[{i}] observation.state = "
-                  f"{[round(v, 4) for v in obs['observation.state']]}")
+            vals = [round(obs[k], 4) for k in names]
+            print(f"[{i}] joints = {vals}")
 
 
 if __name__ == "__main__":

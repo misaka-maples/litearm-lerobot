@@ -42,9 +42,11 @@ LeRobot Robot API ──→ LiteArmRobot ──→ litearm.Arm ──→ USB CDC
 
 | 关注点 | 实现 |
 |---|---|
-| 机器人类型名 | `"litearm"`（注册进 LeRobot 配置注册表） |
-| 观测 | `{"observation.state": [q0..q6]}` —— 7 个绝对关节位置 |
-| 动作 | `{"action": [q0..q6]}` —— 7 个关节位置目标 |
+| 插件发行包名 | `lerobot_robot_litearm`（可被 LeRobot CLI 自动发现） |
+| 机器人类型名 | `"litearm"`（7 轴臂 + 可选夹爪/相机）、`"litearm_grip_camera"`（严格 8 维策略适配器） |
+| 遥操器类型名 | `"litearm_leader"`（零重力主臂 + 可选键盘夹爪触发） |
+| 观测 | `{"joint1.pos": float, ..., "joint7.pos": float}`（+ 可选 `"gripper.pos"`、相机图像） |
+| 动作 | `{"joint1.pos": float, ..., "joint7.pos": float}`（+ 可选 `"gripper.pos"`） |
 | 标定 | 空操作——机械臂上报绝对编码器位置，无需找零 |
 | 运动 | 后台伺服环下发 `arm.joint_follow (0x08)` |
 | 后端 | `litearm.Arm` → USB CDC（`1d50:606f`）→ STM32 → 电机 |
@@ -68,8 +70,8 @@ LiteArm 从机械臂控制器直接上报**绝对**关节位置，因此 `calibr
 ## 安装
 
 ```bash
-pip install litearm-lerobot            # 发布安装
-pip install -e .                       # 开发安装（在源码目录）
+pip install -e .                       # 机械臂 + 相机 + LiteArmLeader 遥操插件
+pip install -e ".[gripper]"            # 同时安装 LiteGrip CAN 夹爪依赖
 ```
 
 若使用专门的 LeRobot 环境，请装进该环境：
@@ -87,16 +89,17 @@ python -m pytest tests/ -q
 ## 快速开始
 
 ```python
-from litearm_lerobot import LiteArmRobot, LiteArmRobotConfig
+from litearm_lerobot import LiteArmRobot, LiteArmRobotConfig, joint_names_for
 
 # port=None 表示按 VID:PID 1d50:606f 自动找 CDC 口。
 with LiteArmRobot(LiteArmRobotConfig(port=None)) as robot:
-    obs = robot.get_observation()             # {"observation.state": [q0..q6]}
-    print(robot.observation_features)         # {"observation.state": (7,)}
+    obs = robot.get_observation()             # {"joint1.pos": q0, ..., "joint7.pos": q6}
+    print(robot.observation_features)         # {"joint1.pos": float, ..., "joint7.pos": float}
 
-    q = list(obs["observation.state"])        # 先读当前位姿
-    q[0] += 0.05                              # 再在它上面偏移
-    robot.send_action({"action": q})          # 非阻塞
+    names = joint_names_for(robot.config.num_joints)
+    action = {k: obs[k] for k in names}       # 先读当前位姿
+    action[names[0]] += 0.05                  # 再在它上面偏移
+    robot.send_action(action)                 # 非阻塞
 ```
 
 `LiteArmRobot` 以 **`litearm`** 之名注册进 LeRobot 的配置注册表
@@ -152,21 +155,23 @@ robot = LiteArmRobot(LiteArmRobotConfig.from_yaml("config.yaml"))
 
 ## 观测 / 动作循环
 
-两个向量都是机械臂控制器上报的**七个绝对关节位置**。观测/动作特征为：
+观测与动作均采用 LeRobot 的扁平逐关节字典格式（配置 `gripper.enabled=True` 时包含
+弧度制 `"gripper.pos"`，配置 `cameras` 时观测包含对应相机图像）：
 
 ```text
-observation_features = {"observation.state": (7,)}
-action_features      = {"action": (7,)}
+observation_features = {"joint1.pos": float, ..., "joint7.pos": float}
+action_features      = {"joint1.pos": float, ..., "joint7.pos": float}
 ```
 
 ```python
 while not done:
-    obs = robot.get_observation()          # {"observation.state": [q0..q6]}
-    action = policy(obs["observation.state"])
-    robot.send_action({"action": action})
+    obs = robot.get_observation()          # {"joint1.pos": q0, ..., "joint7.pos": q6}
+    action = policy(obs)
+    robot.send_action(action)
 ```
 
-`send_action` 先校验输入（必须含 `"action"` 键且正好 `num_joints` 个值），然后做三件事：
+`send_action` 先校验输入（必须包含全部 `joint{i}.pos` 键；若启用夹爪还需包含
+`"gripper.pos"`，且全部为有限浮点数），然后做三件事：
 
 - 把目标钳进从固件读到的软限位。被钳的轴会带轴名和原值记进日志。
 - 把结果登记为伺服环的目标。这是 `send_action` 对机械臂做的**唯一**动作，且立即返回。
@@ -223,17 +228,32 @@ robot.disconnect()
 
 ## LeRobot CLI 集成
 
-LeRobot 通过 `lerobot.robots.utils.make_robot_from_config` 构建机器人，这是一个
-内置机器人名的 if/elif 链——`litearm` 默认不在其中。
-`litearm_lerobot.utils.register()` 会 monkey-patch 该函数，补上 `litearm` 分支：
+本仓库以 **`lerobot_robot_litearm`** 作为发行包名，符合 LeRobot 官方第三方插件
+自动发现前缀（`lerobot_robot_*`）。安装后即可直接使用标准 LeRobot CLI 命令调用
+`--robot.type=litearm`、`--robot.type=litearm_grip_camera` 和
+`--teleop.type=litearm_leader`，无需额外 monkey-patch：
 
-```python
-from litearm_lerobot.utils import register
-register()            # 幂等；程序启动时调用一次
+```bash
+# 主从遥操（主臂开启零重力拖动，从臂实时跟随）
+lerobot-teleoperate \
+  --robot.type=litearm --robot.port=/dev/ttyACM0 --robot.id=follower \
+  --teleop.type=litearm_leader --teleop.port=/dev/ttyACM1 --teleop.id=leader
+
+# 录制数据集（带相机与 LiteGrip 夹爪）
+lerobot-record \
+  --robot.type=litearm --robot.port=/dev/ttyACM0 --robot.id=follower \
+  --robot.gripper.enabled=true --robot.gripper.channel=can0 \
+  --robot.cameras="{front: {type: opencv, index_or_path: 0, width: 640, height: 480, fps: 30}}" \
+  --teleop.type=litearm_leader --teleop.port=/dev/ttyACM1 --teleop.gripper_enabled=true \
+  --dataset.repo_id=local/litearm_demo --dataset.single_task="pick and place"
+
+# 回放数据 / 标定检查
+lerobot-replay --robot.type=litearm --robot.id=follower --dataset.repo_id=local/litearm_demo
+lerobot-calibrate --robot.type=litearm --robot.id=follower
 ```
 
-之后任何 `type` 为 `litearm` 的配置都会解析为 `LiteArmRobot`。程序化使用
-（快速开始路径）无需 patch。
+若在自定义的 Python 脚本中（未调用 `register_third_party_plugins()`）使用工厂函数，
+仍可调用幂等辅助函数 `litearm_lerobot.utils.register()`。
 
 ## 示例
 
@@ -278,14 +298,19 @@ python examples/03_record_dataset.py \
 
 ```text
 litearm-lerobot/
-├── pyproject.toml             包元数据 + pytest 配置
+├── pyproject.toml             包元数据（lerobot_robot_litearm）+ pytest 配置
+├── src/lerobot_robot_litearm/
+│   └── __init__.py            LeRobot CLI 插件入口（重导出 litearm_lerobot）
 ├── src/litearm_lerobot/
-│   ├── __init__.py            公共 API（LiteArmRobot、LiteArmRobotConfig、register）
-│   ├── config.py              LiteArmRobotConfig（LeRobot RobotConfig 子类）
+│   ├── __init__.py            公共 API
+│   ├── config.py              LiteArmRobotConfig（含相机与 LiteGrip 配置）
 │   ├── robot.py               LiteArmRobot —— LeRobot Robot 的实现
+│   ├── grip_camera_robot.py   LiteArmGripCameraRobot —— 严格 8 维策略适配器
+│   ├── gripper.py             LiteGripController —— CAN 夹爪控制器
+│   ├── teleop.py              LiteArmLeader —— 零重力主臂遥操器
 │   ├── servo.py               ServoLoop（后台线程）与唯一的 _send()
 │   ├── safety.py              软限位读取 + 钳位 + 限速参考
-│   └── utils.py               register()——LeRobot 工厂 monkey-patch
+│   └── utils.py               register() —— 可选 LeRobot 工厂辅助
 ├── examples/
 │   ├── 01_read_observation.py
 │   ├── 02_send_action.py

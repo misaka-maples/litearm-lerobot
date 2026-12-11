@@ -148,3 +148,131 @@ def test_dataset_feature_pipeline_and_leader_action_compatibility():
     sample_action = {name: 0.1 for name in robot_full.action_features}
     frame = build_dataset_frame(act_full_ds, sample_action, prefix=ACTION)
     assert frame["action"].shape == (8,)
+
+
+def test_record_loop_reset_window_keeps_tracking_with_camera_and_gripper(
+    fake_gripper, monkeypatch, tmp_path
+):
+    """Simulate lerobot-record episode -> reset_time_s (dataset=None) -> episode 2."""
+    import time
+
+    import numpy as np
+    import pytest
+
+    import litearm
+    import litearm_lerobot.robot as robot_module
+    from conftest import FakeArm, FakeGripper
+    from lerobot.processor import make_default_processors
+
+    follower_arm = FakeArm()
+    leader_arm = FakeArm()
+    arms = iter([follower_arm, leader_arm])
+    monkeypatch.setattr(litearm, "Arm", lambda *a, **kw: next(arms))
+
+    class _Camera:
+        def __init__(self):
+            self.is_connected = False
+            self.image = np.zeros((480, 640, 3), dtype=np.uint8)
+
+        def connect(self):
+            self.is_connected = True
+
+        def async_read(self):
+            return self.image
+
+        def disconnect(self):
+            self.is_connected = False
+
+    cam = _Camera()
+    monkeypatch.setattr(
+        robot_module,
+        "make_cameras_from_configs",
+        lambda cfgs: {next(iter(cfgs)): cam},
+    )
+
+    robot = LiteArmRobot(
+        LiteArmRobotConfig(
+            port="/dev/serial/by-id/follower",
+            engage_sec=0.0,
+            cameras={
+                "front": OpenCVCameraConfig(
+                    index_or_path=0, width=640, height=480, fps=30
+                )
+            },
+            gripper=LiteGripOptions(
+                enabled=True,
+                calibration_file=str(tmp_path / "cal.json"),
+                hold_hz=50.0,
+                grasp_hold_s=0.01,
+            ),
+        )
+    )
+    leader = LiteArmLeader(
+        LiteArmLeaderConfig(
+            port="/dev/serial/by-id/leader",
+            zero_g=True,
+            gripper_enabled=True,
+            use_keyboard=False,
+        )
+    )
+
+    obs_ds = hw_to_dataset_features(robot.observation_features, OBS_STR, use_video=True)
+    act_ds = hw_to_dataset_features(robot.action_features, ACTION, use_video=True)
+    ds_features = {**obs_ds, **act_ds}
+    teleop_proc, robot_act_proc, robot_obs_proc = make_default_processors()
+
+    def _step(record_frame: bool) -> list[dict]:
+        obs = robot.get_observation()
+        obs_processed = robot_obs_proc(obs)
+        if record_frame:
+            _ = build_dataset_frame(ds_features, obs_processed, prefix=OBS_STR)
+        raw_act = leader.get_action()
+        act_teleop = teleop_proc((raw_act, obs))
+        act_to_send = robot_act_proc((act_teleop, obs))
+        sent = robot.send_action(act_to_send)
+        if record_frame:
+            _ = build_dataset_frame(ds_features, act_teleop, prefix=ACTION)
+        return sent
+
+    robot.connect()
+    leader.connect()
+    gripper = FakeGripper.instances[-1]
+    try:
+        # Episode 1 (dataset active)
+        leader_arm.q = [0.05, 0.10, 0.0, 0.0, 0.0, 0.0, 0.0]
+        _step(record_frame=True)
+        assert leader_arm.zero_g_active is True
+
+        # Reset window (dataset=None): move leader J1/J2 by ~25 deg and close gripper
+        leader_arm.q = [0.49, 0.54, 0.0, 0.0, 0.0, 0.0, 0.0]
+        leader.set_gripper_open(False)
+        for _ in range(5):
+            sent = _step(record_frame=False)
+            assert sent["joint1.pos"] == pytest.approx(0.49)
+            assert sent["joint2.pos"] == pytest.approx(0.54)
+            assert sent["gripper.pos"] == pytest.approx(0.0)
+            time.sleep(0.01)
+
+        assert leader_arm.zero_g_active is True
+        assert robot._servo._target[:2] == pytest.approx([0.49, 0.54])
+
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            if any(c[1][0] > 0.15 for c in follower_arm.calls_named("joint_follow")):
+                break
+            time.sleep(0.005)
+        assert any(c[1][0] > 0.15 for c in follower_arm.calls_named("joint_follow"))
+        assert any(
+            isinstance(ev, tuple) and ev[0] == "grasp"
+            for ev in list(gripper.events)
+        )
+
+        # Episode 2 (dataset active again)
+        _step(record_frame=True)
+    finally:
+        robot.disconnect()
+        leader.disconnect()
+
+    assert follower_arm.closed is True
+    assert leader_arm.closed is True
+    assert leader_arm.zero_g_active is False

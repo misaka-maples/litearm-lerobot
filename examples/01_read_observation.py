@@ -21,7 +21,7 @@ from litearm_lerobot import LiteArmRobot, LiteArmRobotConfig, joint_names_for
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--port", default=None,
-                    help="CDC port, e.g. /dev/ttyACM0 "
+                    help="CDC port, e.g. /dev/serial/by-id/... "
                          "(default: auto-detect VID:PID 1d50:606f)")
     ap.add_argument("--count", type=int, default=5, help="number of samples")
     ap.add_argument("--no-enable", action="store_true",

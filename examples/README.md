@@ -11,7 +11,8 @@ repository root with the package installed (see [../README.md](../README.md)).
 
 The arm is connected to this machine over USB CDC, directly — there is no
 litearm-server in this path. The port is auto-detected by VID:PID `1d50:606f`;
-pass `--port /dev/ttyACM0` to pick one explicitly.
+pass `--port /dev/serial/by-id/...` to pick one explicitly when multiple arms
+are attached.
 
 ```bash
 pip install -e .
@@ -47,7 +48,8 @@ python examples/03_record_dataset.py \
   --episodes 1 --episode-length 50 --task push
 ```
 
-Moves the arm (zero-gravity, script, or teleop) while recording
+Moves the arm (zero-gravity, script, or teleop) while recording flat joint
+state (`joint1.pos`..`joint7.pos`) packed via `hw_to_dataset_features()` into
 `observation.state` and `action` frames. The dataset lands at `data/litearm_demo/`,
 usable directly by LeRobot training scripts.
 

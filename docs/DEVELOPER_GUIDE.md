@@ -41,7 +41,7 @@ under the name `litearm`. All fields:
 
 | Field | Default | Description |
 |---|---|---|
-| `port` | `None` | CDC port. `None` = find it by VID:PID `1d50:606f`. Do not hard-code `/dev/ttyACM0`; the port numbers swap between boots. |
+| `port` | `None` | CDC port. `None` = find it by VID:PID `1d50:606f`. Do not hard-code `/dev/ttyACM0`; use `/dev/serial/by-id/...` when two arms are attached. |
 | `move_timeout` | `15.0` | Timeout for one blocking `movej`, in seconds. `movej` returns early once it settles, so this is only a ceiling. |
 | `num_joints` | `7` | Joint count, checked against `arm.n` on `connect()`. A mismatch raises before anything moves. The 1J bench board reports `1`. |
 | `servo_hz` | `250.0` | Servo loop rate in Hz. It feeds `slew_target`'s `dt`, so it should match the real loop period. Setting it **higher** than the loop can actually run does not over-slew: the loop re-anchors when it falls behind, so the reference advances less per real second and the arm moves slower than asked. The error direction is safe. |
@@ -50,6 +50,8 @@ under the name `litearm`. All fields:
 | `k_d` | `None` | Damping gains, one per joint. `None` = the built-in table. Ignored the same way. |
 | `speed_limit` | `None` | Speed ceilings (rad/s), one per joint. `None` = the conservative general table. |
 | `accel_limit` | `None` | Acceleration ceilings (rad/s²), one per joint. `None` = the conservative general table. |
+| `cameras` | `{}` | Mapping of camera feature names (no `.`) to LeRobot `CameraConfig` objects. |
+| `gripper` | `LiteGripOptions()` | Optional LiteGrip CAN gripper configuration (`enabled=False` by default). |
 | `engage_sec` | `0.3` | Seconds the loop spends holding the measured pose at low gain before it starts following. This runs in the host loop, not in the firmware. |
 | `limit_margin` | `0.01` | Inset applied to the soft limits, in rad. Do not raise it — see [Do not](#do-not). |
 | `enable_on_connect` | `True` | Call `enable()` on `connect()`. `True` (the default) starts the servo loop; a failure raises and closes the port. `False` is an observation-only session: no servo loop, `get_observation()` still works, `send_action()` raises. |
@@ -66,16 +68,16 @@ Implementing the abstract members of `lerobot.robots.robot.Robot`:
 | Member | litearm-lerobot |
 |---|---|
 | `name` | `"litearm"` |
-| `observation_features` | `{"observation.state": (7,)}` |
-| `action_features` | `{"action": (7,)}` |
-| `is_connected` | Whether the underlying `litearm.Arm` is open |
-| `connect()` | Open the CDC link, check `arm.n`, read the soft limits, `enable()` if configured, start the servo loop |
+| `observation_features` | `{"joint1.pos": float, ..., "joint7.pos": float}` (+ `"gripper.pos"` and camera shapes if configured) |
+| `action_features` | `{"joint1.pos": float, ..., "joint7.pos": float}` (+ `"gripper.pos"` if enabled) |
+| `is_connected` | Whether the underlying `litearm.Arm`, enabled gripper, and cameras are connected |
+| `connect()` | Open the CDC link, check `arm.n`, read the soft limits, `enable()` if configured, start the servo loop, connect gripper & cameras |
 | `is_calibrated` | Always `True` (the arm uses absolute encoders) |
 | `calibrate()` | No-op (nothing to calibrate) |
 | `configure()` | No-op (gains and limits live in the firmware) |
-| `get_observation()` | `{"observation.state": [q0..q6]}` |
-| `send_action(action)` | Clamp, set the servo loop's target, return the clamped vector |
-| `disconnect()` | Stop the servo loop, hand the arm back, close the link |
+| `get_observation()` | `{"joint1.pos": q0, ..., "joint7.pos": q6}` (+ `"gripper.pos"` and camera frames if configured) |
+| `send_action(action)` | Validate flat dict, clamp joints/gripper, update servo loop & gripper target, return accepted dict |
+| `disconnect()` | Stop the servo loop, hand the arm back first, close the arm link, then disconnect gripper & cameras |
 
 ### send_action and the servo loop
 
@@ -156,25 +158,28 @@ away. They are stated in full, with the reasons, in
 
 ## 4. Dataset recording
 
-`LeRobotDataset` requires **full feature specs** (not the shorthand returned by
-`robot.observation_features`):
+`LeRobotDataset` requires **full feature specs**, which LeRobot derives from the
+flat `observation_features` / `action_features` dictionaries via
+`hw_to_dataset_features()` and `build_dataset_frame()`:
 
 ```python
-features = {
-    "observation.state": {"dtype": "float32", "shape": (7,)},
-    "action":            {"dtype": "float32", "shape": (7,)},
-}
+from lerobot.datasets.utils import build_dataset_frame, hw_to_dataset_features
+from lerobot.utils.constants import ACTION, OBS_STR
+
+obs_features = hw_to_dataset_features(robot.observation_features, OBS_STR, use_video=False)
+act_features = hw_to_dataset_features(robot.action_features, ACTION, use_video=False)
+features = {**obs_features, **act_features}
 ```
 
 `LeRobotDataset.create(repo_id, fps, root, ...)` stores the dataset directly at
 `<root>` and **refuses to overwrite** an existing directory — pick a
 fresh `repo_id` or delete the directory to re-record. Every frame must contain a
-`"task"` key and numpy float32 arrays:
+`"task"` key:
 
 ```python
 dataset.add_frame({
-    "observation.state": np.asarray(obs["observation.state"], dtype=np.float32),
-    "action": np.asarray(action, dtype=np.float32),
+    **build_dataset_frame(obs_features, obs, prefix=OBS_STR),
+    **build_dataset_frame(act_features, sent, prefix=ACTION),
     "task": "push",
 })
 ```
@@ -182,18 +187,21 @@ dataset.add_frame({
 The full loop is `create_episode_buffer()` → `add_frame(...)` × N →
 `save_episode()`. See [examples/03_record_dataset.py](../examples/03_record_dataset.py).
 
-## 5. LeRobot CLI integration (optional)
+## 5. LeRobot CLI integration
 
-LeRobot's `make_robot_from_config` is an if/elif chain over the built-in robot
-names, so `litearm` is not reachable through it without a small monkey-patch.
-`litearm_lerobot.utils.register()` patches it to add the `litearm` branch:
+The package distributes as `lerobot_robot_litearm`, so LeRobot's
+`register_third_party_plugins()` automatically imports `lerobot_robot_litearm`
+at CLI startup and registers `litearm`, `litearm_grip_camera`, and
+`litearm_leader` in Draccus without monkey-patching.
+
+For legacy scripts or custom Python entrypoints that do not run third-party
+plugin discovery, `litearm_lerobot.utils.register()` remains available as an
+idempotent helper:
 
 ```python
 from litearm_lerobot.utils import register
 register()            # idempotent; call once at program startup
 ```
-
-Programmatic use (the main path, shown in the Quick Start) needs no patching.
 
 ## 6. Tests
 

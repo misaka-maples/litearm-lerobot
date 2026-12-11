@@ -12,7 +12,9 @@ changes to LeRobot tooling.
 LeRobot Robot API ──→ LiteArmRobot ──→ litearm.Arm ──→ USB CDC ──→ STM32 ──→ motors
 ```
 
-> Full developer guide & API reference: [docs/DEVELOPER_GUIDE.md](docs/DEVELOPER_GUIDE.md)
+> Quickstart: [docs/QUICKSTART.md](docs/QUICKSTART.md)
+> · Full operator guide: [docs/OPERATOR_GUIDE.md](docs/OPERATOR_GUIDE.md)
+> · Developer guide: [docs/DEVELOPER_GUIDE.md](docs/DEVELOPER_GUIDE.md)
 > · 中文文档：[README.zh-CN.md](README.zh-CN.md)
 
 ---
@@ -201,36 +203,42 @@ That loop is why a LeRobot policy loop never stalls. No call blocks on motion.
 
 ## Record a dataset
 
-`LeRobotDataset` requires **full feature specs**, not the shorthand returned by
-`observation_features`:
+`LeRobotDataset` requires **full feature specs**. Use LeRobot's
+`hw_to_dataset_features()` and `build_dataset_frame()` helpers to convert the
+flat `observation_features` / `action_features` dictionaries:
 
 ```python
 from pathlib import Path
-import numpy as np
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
-from litearm_lerobot import LiteArmRobot, LiteArmRobotConfig
+from lerobot.datasets.utils import build_dataset_frame, hw_to_dataset_features
+from lerobot.utils.constants import ACTION, OBS_STR
+from litearm_lerobot import LiteArmRobot, LiteArmRobotConfig, joint_names_for
 
-robot = LiteArmRobot(LiteArmRobotConfig())
-robot.connect()
-
-features = {
-    "observation.state": {"dtype": "float32", "shape": (robot.config.num_joints,)},
-    "action": {"dtype": "float32", "shape": (robot.config.num_joints,)},
-}
-dataset = LeRobotDataset.create(
-    repo_id="litearm_demo", fps=30,
-    root=Path("data") / "litearm_demo",          # this directory must NOT exist
-    robot_type=robot.name, features=features, use_videos=False,
-)
-dataset.episode_buffer = dataset.create_episode_buffer()
-obs = robot.get_observation()
-dataset.add_frame({
-    "observation.state": np.asarray(obs["observation.state"], dtype=np.float32),
-    "action": np.asarray(obs["observation.state"], dtype=np.float32),
-    "task": "push",
-})
-dataset.save_episode()
-robot.disconnect()
+with LiteArmRobot(LiteArmRobotConfig()) as robot:
+    obs_features = hw_to_dataset_features(
+        robot.observation_features, OBS_STR, use_video=False
+    )
+    act_features = hw_to_dataset_features(
+        robot.action_features, ACTION, use_video=False
+    )
+    dataset = LeRobotDataset.create(
+        repo_id="litearm_demo",
+        fps=30,
+        root=Path("data") / "litearm_demo",      # this directory must NOT exist
+        robot_type=robot.name,
+        features={**obs_features, **act_features},
+        use_videos=False,
+    )
+    dataset.episode_buffer = dataset.create_episode_buffer()
+    obs = robot.get_observation()
+    names = joint_names_for(robot.config.num_joints)
+    sent = robot.send_action({k: obs[k] for k in names})
+    dataset.add_frame({
+        **build_dataset_frame(obs_features, obs, prefix=OBS_STR),
+        **build_dataset_frame(act_features, sent, prefix=ACTION),
+        "task": "push",
+    })
+    dataset.save_episode()
 ```
 
 Key points:
@@ -250,30 +258,44 @@ The ready-made recording script is
 
 This package installs under the distribution name **`lerobot_robot_litearm`**,
 which matches LeRobot's third-party plugin discovery prefix
-(`lerobot_robot_*`). Standard LeRobot CLI tools automatically discover
-`--robot.type=litearm`, `--robot.type=litearm_grip_camera`, and
-`--teleop.type=litearm_leader` without any manual patching:
+(`lerobot_robot_*`). LeRobot 0.4.x provides split `lerobot-*` entry points (there
+is no `lerobot` meta-command): `lerobot-info`, `lerobot-find-port`,
+`lerobot-find-cameras`, `lerobot-teleoperate`, `lerobot-record`,
+`lerobot-replay`, and `lerobot-calibrate`.
+
+Because both follower and leader LiteArms expose VID:PID `1d50:606f` (and
+`find_cdc_port()` only returns the first match), bind stable
+`/dev/serial/by-id/...` (or `/dev/serial/by-path/...`) paths instead of
+`/dev/ttyACM*` in two-arm sessions. For full step-by-step instructions on dual
+CDC binding, V4L2 multi-node camera selection, and SocketCAN `can0` setup, see
+[docs/QUICKSTART.md](docs/QUICKSTART.md) and
+[docs/OPERATOR_GUIDE.md](docs/OPERATOR_GUIDE.md).
 
 ```bash
 # Teleoperate follower LiteArm from a zero-gravity leader LiteArm
 lerobot-teleoperate \
-  --robot.type=litearm --robot.port=/dev/ttyACM0 --robot.id=follower \
-  --teleop.type=litearm_leader --teleop.port=/dev/ttyACM1 --teleop.id=leader
+  --robot.type=litearm --robot.port=/dev/serial/by-id/<follower> --robot.id=follower \
+  --teleop.type=litearm_leader --teleop.port=/dev/serial/by-id/<leader> --teleop.id=leader
 
 # Record a dataset with camera + LiteGrip gripper
+# Note: both robot.gripper.enabled and teleop.gripper_enabled default to false,
+# and can0 must already be UP at 1 Mbit/s.
 lerobot-record \
-  --robot.type=litearm --robot.port=/dev/ttyACM0 --robot.id=follower \
+  --robot.type=litearm --robot.port=/dev/serial/by-id/<follower> --robot.id=follower \
   --robot.gripper.enabled=true --robot.gripper.channel=can0 \
   --robot.cameras="{front: {type: opencv, index_or_path: 0, width: 640, height: 480, fps: 30}}" \
-  --teleop.type=litearm_leader --teleop.port=/dev/ttyACM1 --teleop.gripper_enabled=true \
+  --teleop.type=litearm_leader --teleop.port=/dev/serial/by-id/<leader> --teleop.gripper_enabled=true \
   --dataset.repo_id=local/litearm_demo --dataset.single_task="pick and place"
 
 # Replay a recorded episode or calibrate (no-op check)
-lerobot-replay --robot.type=litearm --robot.id=follower --dataset.repo_id=local/litearm_demo
-lerobot-calibrate --robot.type=litearm --robot.id=follower
+lerobot-replay --robot.type=litearm --robot.port=/dev/serial/by-id/<follower> --robot.id=follower --dataset.repo_id=local/litearm_demo
+lerobot-calibrate --robot.type=litearm --robot.port=/dev/serial/by-id/<follower> --robot.id=follower
 ```
 
-For custom Python entrypoints that do not call `register_third_party_plugins()`,
+To use `--robot.cameras`, run `lerobot-find-cameras` first (some multi-node
+cameras such as Orbbec Gemini 305 expose non-color/metadata nodes that log
+timeouts; pass only the working YUYV/MJPG color node index or path). For custom
+Python entrypoints that do not call `register_third_party_plugins()`,
 `litearm_lerobot.utils.register()` remains available as an idempotent helper.
 
 ## Examples
@@ -311,8 +333,8 @@ first step. Each example's options are described in
 | `RuntimeError: LiteArmRobot is not connected` | Call `robot.connect()` before `get_observation()`/`send_action()`. |
 | `RuntimeError: No robot state received yet` | The link is up but no state frame has arrived yet. Retry after a moment. |
 | `RuntimeError: 伺服环已停（joint_follow 下发失败）：...` | The servo loop died and the arm is no longer under control. The message carries the original error. Reconnect and check the link. |
-| `ValueError: action must have 7 joints, got N` | The action vector must contain exactly `num_joints` values. |
-| `ValueError: action dict must contain an 'action' key` | `send_action` expects `{"action": [..]}`. |
+| `ValueError: action is missing required keys: [...]` | `send_action` expects flat keys `{"joint1.pos": ..., ..., "joint7.pos": ...}` (plus `"gripper.pos"` when `gripper.enabled=True`). |
+| `ValueError: NonFiniteTarget` / `must be finite` | Action contains `NaN` or `Inf`. Ensure all joint and gripper values are finite floats. |
 | `ValueError: 关节数不符：固件报 1，配置是 7` | The firmware reports a different joint count than `num_joints`. The 1J bench board reports `1`; a 7J arm reports `7`. |
 | `enable()` fails on connect | A direct link cannot be read-only, so this means the arm is not answering. Check the power and the CDC cable. |
 | Dataset already exists at `<root>` | `LeRobotDataset.create` refuses to overwrite. Pick a new `--repo-id` or delete the directory. |
@@ -341,14 +363,24 @@ litearm-lerobot/
 │   └── README.md / README.zh-CN.md
 ├── tests/                     mock unit tests (no hardware)
 └── docs/
+    ├── QUICKSTART.md
+    ├── QUICKSTART.zh-CN.md
+    ├── OPERATOR_GUIDE.md
+    ├── OPERATOR_GUIDE.zh-CN.md
     ├── DEVELOPER_GUIDE.md
     └── DEVELOPER_GUIDE.zh-CN.md
 ```
 
 ## Documentation & license
 
+- One-page quickstart (install → bind ports → teleop → record):
+  [docs/QUICKSTART.md](docs/QUICKSTART.md)
+- Full operator guide (dual CDC ports, cameras, LiteGrip CAN, recording, replay):
+  [docs/OPERATOR_GUIDE.md](docs/OPERATOR_GUIDE.md)
 - Developer guide & API reference (interface details, dataset recording, CLI
   integration internals): [docs/DEVELOPER_GUIDE.md](docs/DEVELOPER_GUIDE.md)
 - 中文使用说明：[README.zh-CN.md](README.zh-CN.md)
+- 中文快速上手：[docs/QUICKSTART.zh-CN.md](docs/QUICKSTART.zh-CN.md)
+- 中文操作手册：[docs/OPERATOR_GUIDE.zh-CN.md](docs/OPERATOR_GUIDE.zh-CN.md)
 - 中文开发指南：[docs/DEVELOPER_GUIDE.zh-CN.md](docs/DEVELOPER_GUIDE.zh-CN.md)
 - License: see `pyproject.toml` (`LicenseRef-Proprietary`).

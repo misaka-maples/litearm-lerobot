@@ -10,7 +10,9 @@
 LeRobot Robot API ──→ LiteArmRobot ──→ litearm.Arm ──→ USB CDC ──→ STM32 ──→ motors
 ```
 
-> 完整开发指南与 API 参考：[docs/DEVELOPER_GUIDE.zh-CN.md](docs/DEVELOPER_GUIDE.zh-CN.md)
+> 快速上手：[docs/QUICKSTART.zh-CN.md](docs/QUICKSTART.zh-CN.md)
+> · 完整操作手册：[docs/OPERATOR_GUIDE.zh-CN.md](docs/OPERATOR_GUIDE.zh-CN.md)
+> · 开发指南：[docs/DEVELOPER_GUIDE.zh-CN.md](docs/DEVELOPER_GUIDE.zh-CN.md)
 > · English: [README.md](README.md)
 
 ---
@@ -185,35 +187,42 @@ while not done:
 
 ## 录制数据集
 
-`LeRobotDataset` 要求**完整 feature 描述**（不是 `observation_features` 返回的简写）：
+`LeRobotDataset` 要求**完整 feature 描述**。请配合 LeRobot 的
+`hw_to_dataset_features()` 与 `build_dataset_frame()` 使用扁平的
+`observation_features` / `action_features` 字典：
 
 ```python
 from pathlib import Path
-import numpy as np
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
-from litearm_lerobot import LiteArmRobot, LiteArmRobotConfig
+from lerobot.datasets.utils import build_dataset_frame, hw_to_dataset_features
+from lerobot.utils.constants import ACTION, OBS_STR
+from litearm_lerobot import LiteArmRobot, LiteArmRobotConfig, joint_names_for
 
-robot = LiteArmRobot(LiteArmRobotConfig())
-robot.connect()
-
-features = {
-    "observation.state": {"dtype": "float32", "shape": (robot.config.num_joints,)},
-    "action": {"dtype": "float32", "shape": (robot.config.num_joints,)},
-}
-dataset = LeRobotDataset.create(
-    repo_id="litearm_demo", fps=30,
-    root=Path("data") / "litearm_demo",          # 该目录必须不存在
-    robot_type=robot.name, features=features, use_videos=False,
-)
-dataset.episode_buffer = dataset.create_episode_buffer()
-obs = robot.get_observation()
-dataset.add_frame({
-    "observation.state": np.asarray(obs["observation.state"], dtype=np.float32),
-    "action": np.asarray(obs["observation.state"], dtype=np.float32),
-    "task": "push",
-})
-dataset.save_episode()
-robot.disconnect()
+with LiteArmRobot(LiteArmRobotConfig()) as robot:
+    obs_features = hw_to_dataset_features(
+        robot.observation_features, OBS_STR, use_video=False
+    )
+    act_features = hw_to_dataset_features(
+        robot.action_features, ACTION, use_video=False
+    )
+    dataset = LeRobotDataset.create(
+        repo_id="litearm_demo",
+        fps=30,
+        root=Path("data") / "litearm_demo",      # 该目录必须不存在
+        robot_type=robot.name,
+        features={**obs_features, **act_features},
+        use_videos=False,
+    )
+    dataset.episode_buffer = dataset.create_episode_buffer()
+    obs = robot.get_observation()
+    names = joint_names_for(robot.config.num_joints)
+    sent = robot.send_action({k: obs[k] for k in names})
+    dataset.add_frame({
+        **build_dataset_frame(obs_features, obs, prefix=OBS_STR),
+        **build_dataset_frame(act_features, sent, prefix=ACTION),
+        "task": "push",
+    })
+    dataset.save_episode()
 ```
 
 要点：
@@ -229,31 +238,42 @@ robot.disconnect()
 ## LeRobot CLI 集成
 
 本仓库以 **`lerobot_robot_litearm`** 作为发行包名，符合 LeRobot 官方第三方插件
-自动发现前缀（`lerobot_robot_*`）。安装后即可直接使用标准 LeRobot CLI 命令调用
-`--robot.type=litearm`、`--robot.type=litearm_grip_camera` 和
-`--teleop.type=litearm_leader`，无需额外 monkey-patch：
+自动发现前缀（`lerobot_robot_*`）。LeRobot 0.4.x 提供拆分的 `lerobot-*` 入口命令
+（没有顶层 `lerobot` 元命令）：`lerobot-info`、`lerobot-find-port`、
+`lerobot-find-cameras`、`lerobot-teleoperate`、`lerobot-record`、`lerobot-replay`、
+`lerobot-calibrate`。
+
+由于主臂和从臂均使用相同的 VID:PID（`1d50:606f`），且 `find_cdc_port()` 只返回
+第一个匹配端口，双臂场景务必绑定稳定的 `/dev/serial/by-id/...`（或
+`/dev/serial/by-path/...`），不要硬编码 `/dev/ttyACM*`。关于双臂绑定、多节点
+V4L2 相机筛选以及 SocketCAN `can0` 配置，请见
+[docs/QUICKSTART.zh-CN.md](docs/QUICKSTART.zh-CN.md) 与
+[docs/OPERATOR_GUIDE.zh-CN.md](docs/OPERATOR_GUIDE.zh-CN.md)。
 
 ```bash
 # 主从遥操（主臂开启零重力拖动，从臂实时跟随）
 lerobot-teleoperate \
-  --robot.type=litearm --robot.port=/dev/ttyACM0 --robot.id=follower \
-  --teleop.type=litearm_leader --teleop.port=/dev/ttyACM1 --teleop.id=leader
+  --robot.type=litearm --robot.port=/dev/serial/by-id/<follower> --robot.id=follower \
+  --teleop.type=litearm_leader --teleop.port=/dev/serial/by-id/<leader> --teleop.id=leader
 
 # 录制数据集（带相机与 LiteGrip 夹爪）
+# 注意：robot.gripper.enabled 与 teleop.gripper_enabled 默认均为 false，且需先以 1 Mbit/s 拉起 can0
 lerobot-record \
-  --robot.type=litearm --robot.port=/dev/ttyACM0 --robot.id=follower \
+  --robot.type=litearm --robot.port=/dev/serial/by-id/<follower> --robot.id=follower \
   --robot.gripper.enabled=true --robot.gripper.channel=can0 \
   --robot.cameras="{front: {type: opencv, index_or_path: 0, width: 640, height: 480, fps: 30}}" \
-  --teleop.type=litearm_leader --teleop.port=/dev/ttyACM1 --teleop.gripper_enabled=true \
+  --teleop.type=litearm_leader --teleop.port=/dev/serial/by-id/<leader> --teleop.gripper_enabled=true \
   --dataset.repo_id=local/litearm_demo --dataset.single_task="pick and place"
 
 # 回放数据 / 标定检查
-lerobot-replay --robot.type=litearm --robot.id=follower --dataset.repo_id=local/litearm_demo
-lerobot-calibrate --robot.type=litearm --robot.id=follower
+lerobot-replay --robot.type=litearm --robot.port=/dev/serial/by-id/<follower> --robot.id=follower --dataset.repo_id=local/litearm_demo
+lerobot-calibrate --robot.type=litearm --robot.port=/dev/serial/by-id/<follower> --robot.id=follower
 ```
 
-若在自定义的 Python 脚本中（未调用 `register_third_party_plugins()`）使用工厂函数，
-仍可调用幂等辅助函数 `litearm_lerobot.utils.register()`。
+配置 `--robot.cameras` 前请先运行 `lerobot-find-cameras`（如 Orbbec Gemini 305 等
+多节点相机只有其中一个 YUYV/MJPG 彩色节点可用于 OpenCV，非彩色节点会报超时/RealSense
+日志）。若在自定义 Python 脚本中未调用 `register_third_party_plugins()`，仍可调用
+`litearm_lerobot.utils.register()`。
 
 ## 示例
 
@@ -288,8 +308,8 @@ python examples/03_record_dataset.py \
 | `RuntimeError: LiteArmRobot is not connected` | 在 `get_observation()`/`send_action()` 前先调用 `robot.connect()`。 |
 | `RuntimeError: No robot state received yet` | 链路已通但状态帧还没到。稍后重试。 |
 | `RuntimeError: 伺服环已停（joint_follow 下发失败）：...` | 伺服环已死，机械臂不再受控。消息里带着原始错误。重连并检查链路。 |
-| `ValueError: action must have 7 joints, got N` | 动作向量必须正好 `num_joints` 个值。 |
-| `ValueError: action dict must contain an 'action' key` | `send_action` 期望 `{"action": [..]}`。 |
+| `ValueError: action is missing required keys: [...]` | `send_action` 期望扁平键 `{"joint1.pos": ..., ..., "joint7.pos": ...}`（启用夹爪时还需 `"gripper.pos"`）。 |
+| `ValueError: NonFiniteTarget` / `must be finite` | 动作里出现 `NaN` 或 `Inf`，请确认所有关节与夹爪目标均为有限浮点数。 |
 | `ValueError: 关节数不符：固件报 1，配置是 7` | 固件上报的关节数与 `num_joints` 不一致。1J 台架板报 `1`，7J 整臂报 `7`。 |
 | 连接时 `enable()` 失败 | 直连不可能是只读，因此这意味着机械臂没有应答。检查供电与 CDC 线缆。 |
 | `<root>` 数据集已存在 | `LeRobotDataset.create` 拒绝覆盖。换新的 `--repo-id` 或删除目录。 |
@@ -318,14 +338,25 @@ litearm-lerobot/
 │   └── README.md / README.zh-CN.md
 ├── tests/                     mock 单元测试（无需硬件）
 └── docs/
+    ├── QUICKSTART.md
+    ├── QUICKSTART.zh-CN.md
+    ├── OPERATOR_GUIDE.md
+    ├── OPERATOR_GUIDE.zh-CN.md
     ├── DEVELOPER_GUIDE.md
     └── DEVELOPER_GUIDE.zh-CN.md
 ```
 
 ## 文档与许可证
 
+- 一页快速上手（安装 → 绑定端口 → 遥操 → 录数据）：
+  [docs/QUICKSTART.zh-CN.md](docs/QUICKSTART.zh-CN.md)
+- 完整实操手册（双臂端口绑定、相机筛选、LiteGrip CAN、录数据与回放）：
+  [docs/OPERATOR_GUIDE.zh-CN.md](docs/OPERATOR_GUIDE.zh-CN.md)
 - 开发指南与 API 参考（接口细节、数据集录制、CLI 集成内部实现）：
   [docs/DEVELOPER_GUIDE.zh-CN.md](docs/DEVELOPER_GUIDE.zh-CN.md)
-- English developer guide: [docs/DEVELOPER_GUIDE.md](docs/DEVELOPER_GUIDE.md)
-- English: [README.md](README.md)
+- English quickstart / operator / developer guides:
+  [docs/QUICKSTART.md](docs/QUICKSTART.md) ·
+  [docs/OPERATOR_GUIDE.md](docs/OPERATOR_GUIDE.md) ·
+  [docs/DEVELOPER_GUIDE.md](docs/DEVELOPER_GUIDE.md)
+- English README: [README.md](README.md)
 - 许可证：见 `pyproject.toml`（`LicenseRef-Proprietary`）。

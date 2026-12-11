@@ -40,7 +40,7 @@ python -m pytest tests/ -q
 
 | 字段 | 默认值 | 说明 |
 |---|---|---|
-| `port` | `None` | CDC 端口。`None` = 按 VID:PID `1d50:606f` 自动找。别写死 `/dev/ttyACM0`：端口编号会在重启之间互换。 |
+| `port` | `None` | CDC 端口。`None` = 按 VID:PID `1d50:606f` 自动找。别写死 `/dev/ttyACM0`，双臂场景请绑定 `/dev/serial/by-id/...`。 |
 | `move_timeout` | `15.0` | 单次阻塞 `movej` 的超时（秒）。`movej` 到位即提前返回，所以这只是上限。 |
 | `num_joints` | `7` | 关节数，连接后与 `arm.n` 对账。不符会在任何运动之前就抛。1J 台架板报 `1`。 |
 | `servo_hz` | `250.0` | 伺服环节拍（Hz）。它直接进 `slew_target` 的 `dt`，应接近真实周期。⚠ 取值**偏高**不会过冲：掉帧时循环会重锚，于是参考每个真实秒推进得更少、臂比预期**更慢**。这个错法方向是安全的。 |
@@ -49,6 +49,8 @@ python -m pytest tests/ -q
 | `k_d` | `None` | 逐关节阻尼增益。`None` = 内置表。忽略方式同上。 |
 | `speed_limit` | `None` | 逐关节速度上限（rad/s）。`None` = 保守的通用档。 |
 | `accel_limit` | `None` | 逐关节加速度上限（rad/s²）。`None` = 保守的通用档。 |
+| `cameras` | `{}` | 相机配置映射，键为观测特征名（不能含 `.`），值为 LeRobot `CameraConfig`。 |
+| `gripper` | `LiteGripOptions()` | 可选 LiteGrip CAN 夹爪配置（默认 `enabled=False`）。 |
 | `engage_sec` | `0.3` | 接管时先以低增益托住实测位姿的秒数。这一段跑在**上位机**的伺服循环里，不是固件。 |
 | `limit_margin` | `0.01` | 软限位内缩量（rad）。**不能调大**——见[不要](#不要)。 |
 | `enable_on_connect` | `True` | `connect()` 时调 `enable()`。`True`（默认）会起伺服环，失败即抛并关上串口。`False` 是只读会话：不起伺服环，`get_observation()` 照常，`send_action()` 会抛。 |
@@ -64,16 +66,16 @@ python -m pytest tests/ -q
 | 成员 | litearm-lerobot |
 |---|---|
 | `name` | `"litearm"` |
-| `observation_features` | `{"observation.state": (7,)}` |
-| `action_features` | `{"action": (7,)}` |
-| `is_connected` | 底层 `litearm.Arm` 是否打开 |
-| `connect()` | 打开 CDC 链路、核对 `arm.n`、读软限位、按配置 `enable()`、启动伺服环 |
+| `observation_features` | `{"joint1.pos": float, ..., "joint7.pos": float}`（启用时附带 `"gripper.pos"` 与相机形状） |
+| `action_features` | `{"joint1.pos": float, ..., "joint7.pos": float}`（启用时附带 `"gripper.pos"`） |
+| `is_connected` | 底层 `litearm.Arm`、已启用的夹爪和相机是否全部连接 |
+| `connect()` | 打开 CDC 链路、核对 `arm.n`、读软限位、按配置 `enable()`、启动伺服环并连接夹爪/相机 |
 | `is_calibrated` | 恒为 `True`（机械臂使用绝对编码器） |
 | `calibrate()` | 空操作（无需标定） |
 | `configure()` | 空操作（增益与限位都在固件里） |
-| `get_observation()` | `{"observation.state": [q0..q6]}` |
-| `send_action(action)` | 钳位、登记伺服环目标、回传钳位后的向量 |
-| `disconnect()` | 停止伺服环、把臂交回、关闭链路 |
+| `get_observation()` | `{"joint1.pos": q0, ..., "joint7.pos": q6}`（启用时附带 `"gripper.pos"` 与相机图像） |
+| `send_action(action)` | 校验扁平字典、钳位关节与夹爪、更新伺服与夹爪目标、回传实际接受的字典 |
+| `disconnect()` | 停止伺服环并先将机械臂交回固件持位，再断开夹爪与相机 |
 
 ### send_action 与伺服环
 
@@ -137,24 +139,27 @@ python -m pytest tests/ -q
 
 ## 4. 数据集录制
 
-`LeRobotDataset` 要求**完整 feature 描述**（不是 `robot.observation_features`
-返回的简写）：
+`LeRobotDataset` 要求**完整 feature 描述**，可通过 LeRobot 的
+`hw_to_dataset_features()` 与 `build_dataset_frame()` 从扁平的
+`observation_features` / `action_features` 字典直接生成：
 
 ```python
-features = {
-    "observation.state": {"dtype": "float32", "shape": (7,)},
-    "action":            {"dtype": "float32", "shape": (7,)},
-}
+from lerobot.datasets.utils import build_dataset_frame, hw_to_dataset_features
+from lerobot.utils.constants import ACTION, OBS_STR
+
+obs_features = hw_to_dataset_features(robot.observation_features, OBS_STR, use_video=False)
+act_features = hw_to_dataset_features(robot.action_features, ACTION, use_video=False)
+features = {**obs_features, **act_features}
 ```
 
 `LeRobotDataset.create(repo_id, fps, root, ...)` 会把数据集直接存在
 `<root>`，且**拒绝覆盖**已存在的目录——请换新的 `repo_id` 或删目录
-重录。每一帧必须含 `"task"` 键且为 numpy float32 数组：
+重录。每一帧必须含 `"task"` 键：
 
 ```python
 dataset.add_frame({
-    "observation.state": np.asarray(obs["observation.state"], dtype=np.float32),
-    "action": np.asarray(action, dtype=np.float32),
+    **build_dataset_frame(obs_features, obs, prefix=OBS_STR),
+    **build_dataset_frame(act_features, sent, prefix=ACTION),
     "task": "push",
 })
 ```
@@ -162,18 +167,19 @@ dataset.add_frame({
 完整循环为 `create_episode_buffer()` → `add_frame(...)` × N →
 `save_episode()`。见 [examples/03_record_dataset.py](../examples/03_record_dataset.py)。
 
-## 5. LeRobot CLI 集成（可选）
+## 5. LeRobot CLI 集成
 
-LeRobot 的 `make_robot_from_config` 是内置机器人名的 if/elif 链，`litearm`
-不在其中，需加一个小 monkey-patch 才能进入。`litearm_lerobot.utils.register()`
-可为它补上 `litearm` 分支：
+本包发行名为 `lerobot_robot_litearm`，LeRobot CLI 启动时调用
+`register_third_party_plugins()` 会自动导入 `lerobot_robot_litearm` 并注册
+`litearm`、`litearm_grip_camera` 与 `litearm_leader`，无需额外 monkey-patch。
+
+若在未调用第三方插件自动发现的自定义入口中运行，仍可调用幂等的
+`litearm_lerobot.utils.register()`：
 
 ```python
 from litearm_lerobot.utils import register
 register()            # 幂等；程序启动时调用一次
 ```
-
-程序化使用（主要路径，见快速开始）无需 patch。
 
 ## 6. 测试
 
